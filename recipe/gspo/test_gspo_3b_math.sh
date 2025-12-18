@@ -14,10 +14,10 @@
 set -xeuo pipefail
 
 # activate the venv
-echo "Activating verl environment..."
-eval "$(conda shell.bash hook)"
-conda deactivate
-conda activate verl
+# echo "Activating verl environment..."
+# eval "$(conda shell.bash hook)"
+# conda deactivate
+# conda activate verl
 
 # can make training faster, depends on your infrastructure
 export NCCL_IBEXT_DISABLE=1
@@ -44,7 +44,7 @@ project_name='RL-GSPO'
 adv_estimator=grpo
 loss_mode=gspo
 loss_agg_mode="seq-mean-token-mean"
-MODEL_PATH=Qwen/Qwen2.5-3B-Instruct
+MODEL_PATH=/mnt/storage/models/Qwen/Qwen3-8B
 offload=false # it's a small model, offloading will just slow-down training
 rollout_engine=vllm
 rollout_mode=sync # can be async to speedup large scale xps
@@ -52,7 +52,7 @@ gpu_memory_utilization=0.8
 reward_manager=dapo
 adv_estimator=grpo
 shuffle_dataset=true
-first_time_dataset_prep=true # prepare dataset
+first_time_dataset_prep=false # prepare dataset
 
 test_freq=10
 save_freq=10
@@ -105,8 +105,8 @@ if [ "$first_time_dataset_prep" = true ]; then
     python examples/data_preprocess/gsm8k.py --local_save_dir /data/gsm8k/
 fi
 
-gsm8k_train_path=/data/gsm8k/train.parquet
-gsm8k_test_path=/data/gsm8k/test.parquet
+gsm8k_train_path=/mnt/storage/MLLM/zyf/verl/data/gsm8k/train.parquet
+gsm8k_test_path=/mnt/storage/MLLM/zyf/verl/data/gsm8k/test.parquet
 
 # set the paths
 train_files="['$gsm8k_train_path']"
@@ -175,7 +175,7 @@ python3 -m verl.trainer.main_ppo \
     +reward_model.reward_kwargs.overlong_buffer_cfg.penalty_factor=${overlong_penalty_factor} \
     +reward_model.reward_kwargs.overlong_buffer_cfg.log=false \
     +reward_model.reward_kwargs.max_resp_len=${max_response_length} \
-    trainer.logger='["console","wandb"]' \
+    trainer.logger='["console","tensorboard"]' \
     trainer.project_name="${project_name}" \
     trainer.experiment_name="${exp_name}" \
     trainer.n_gpus_per_node="${GPUS_PER_NODE}" \

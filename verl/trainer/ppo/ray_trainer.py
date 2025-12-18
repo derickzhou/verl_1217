@@ -331,6 +331,8 @@ class RayPPOTrainer:
             experiment_name=self.config.trainer.experiment_name,
         )
 
+        self._use_gspo_joint_log_prob_reward = self._is_gspo_policy_loss()
+
         # if ref_in_actor is True, the reference policy will be actor without lora applied
         self.ref_in_actor = (
             config.actor_rollout_ref.model.get("lora_rank", 0) > 0
@@ -603,6 +605,37 @@ class RayPPOTrainer:
 
             test_batch = test_batch.union(test_output_gen_batch)
             test_batch.meta_info["validate"] = True
+
+            # if self._use_gspo_joint_log_prob_reward:
+            #     if "response_mask" not in test_batch.batch:
+            #         test_batch.batch["response_mask"] = compute_response_mask(test_batch)
+            #     val_old_log_prob = self.actor_rollout_wg.compute_log_prob(test_batch)
+            #     if "entropys" in val_old_log_prob.batch:
+            #         val_old_log_prob.batch.pop("entropys")
+            #     test_batch = test_batch.union(val_old_log_prob)
+            #     self._prepare_gspo_reward_metadata(test_batch)
+
+            if self._use_gspo_joint_log_prob_reward:
+                if "response_mask" not in test_batch.batch:
+                    test_batch.batch["response_mask"] = compute_response_mask(test_batch)
+                
+                # --- 新增：补齐逻辑 ---
+                size_divisor = self.actor_rollout_wg.world_size
+                test_batch_padded, pad_size = pad_dataproto_to_divisor(test_batch, size_divisor)
+                
+                # 使用补齐后的 batch 计算 log_prob
+                val_old_log_prob_padded = self.actor_rollout_wg.compute_log_prob(test_batch_padded)
+                
+                # 去除补齐
+                val_old_log_prob = unpad_dataproto(val_old_log_prob_padded, pad_size=pad_size)
+                # --- 新增结束 ---
+
+                if "entropys" in val_old_log_prob.batch:
+                    val_old_log_prob.batch.pop("entropys")
+                
+                # 此时 val_old_log_prob 大小已恢复为 1319，可以安全合并
+                test_batch = test_batch.union(val_old_log_prob)
+                self._prepare_gspo_reward_metadata(test_batch)
 
             # evaluate using reward_function
             if self.val_reward_fn is None:
@@ -1013,6 +1046,72 @@ class RayPPOTrainer:
         # Return unchanged batch and empty metrics if IS is disabled
         return batch, {}
 
+    def _is_gspo_policy_loss(self) -> bool:
+        loss_mode = OmegaConf.select(self.config, "actor_rollout_ref.actor.policy_loss.loss_mode")
+        return loss_mode is not None and str(loss_mode).lower() == "gspo"
+
+    def _ensure_extra_info_dicts(self, batch: DataProto) -> np.ndarray:
+        extra_info = batch.non_tensor_batch.get("extra_info")
+        batch_size = len(batch)
+        if extra_info is None:
+            extra_info = np.empty(batch_size, dtype=object)
+            for i in range(batch_size):
+                extra_info[i] = {}
+            batch.non_tensor_batch["extra_info"] = extra_info
+        else:
+            if len(extra_info) != batch_size:
+                raise ValueError(
+                    f"extra_info length mismatch: expected {batch_size}, got {len(extra_info)}"
+                )
+            for i in range(batch_size):
+                entry = extra_info[i]
+                if entry is None:
+                    entry = {}
+                elif not isinstance(entry, dict):
+                    entry = dict(entry)
+                extra_info[i] = entry
+        return extra_info
+
+    def _prepare_gspo_reward_metadata(self, batch: DataProto) -> dict[str, torch.Tensor]:
+        old_log_probs = batch.batch["old_log_probs"]
+        response_mask = batch.batch["response_mask"]
+        mask = response_mask.to(device=old_log_probs.device, dtype=old_log_probs.dtype)
+
+        joint_log_prob = (old_log_probs * mask).sum(dim=-1)
+        seq_lengths = torch.clamp(mask.sum(dim=-1), min=1.0)
+        avg_joint_log_prob = joint_log_prob / seq_lengths
+
+        extra_info = self._ensure_extra_info_dicts(batch)
+        joint_log_prob_cpu = joint_log_prob.detach().cpu()
+        avg_log_prob_cpu = avg_joint_log_prob.detach().cpu()
+        seq_lengths_cpu = seq_lengths.detach().cpu()
+
+        for idx in range(len(batch)):
+            entry = extra_info[idx]
+            entry["gspo_joint_log_prob"] = float(joint_log_prob_cpu[idx])
+            entry["gspo_joint_log_prob_per_token"] = float(avg_log_prob_cpu[idx])
+            entry["gspo_response_length"] = int(max(1, round(seq_lengths_cpu[idx].item())))
+            extra_info[idx] = entry
+
+        return {
+            "joint_log_prob": joint_log_prob,
+            "avg_joint_log_prob": avg_joint_log_prob,
+            "seq_lengths": seq_lengths,
+        }
+
+    def _apply_gspo_token_reward(
+        self, reward_tensor: torch.Tensor, batch: DataProto, gspo_reward_context: dict[str, torch.Tensor]
+    ) -> torch.Tensor:
+        if not gspo_reward_context:
+            return reward_tensor
+
+        response_mask = batch.batch["response_mask"].to(device=reward_tensor.device, dtype=reward_tensor.dtype)
+        avg_joint_log_prob = gspo_reward_context["avg_joint_log_prob"].to(
+            device=reward_tensor.device, dtype=reward_tensor.dtype
+        )
+        per_token_reward = avg_joint_log_prob.unsqueeze(-1) * response_mask
+        return per_token_reward
+
     def fit(self):
         """
         The training loop of PPO.
@@ -1070,6 +1169,7 @@ class RayPPOTrainer:
             for batch_dict in self.train_dataloader:
                 metrics = {}
                 timing_raw = {}
+                gspo_reward_context = None
 
                 with marked_timer("start_profile", timing_raw):
                     self._start_profiling(
@@ -1148,20 +1248,6 @@ class RayPPOTrainer:
                     # compute global_valid tokens
                     batch.meta_info["global_token_num"] = torch.sum(batch.batch["attention_mask"], dim=-1).tolist()
 
-                    with marked_timer("reward", timing_raw, color="yellow"):
-                        # compute reward model score
-                        if self.use_rm and "rm_scores" not in batch.batch.keys():
-                            reward_tensor = self.rm_wg.compute_rm_score(batch)
-                            batch = batch.union(reward_tensor)
-
-                        if self.config.reward_model.launch_reward_fn_async:
-                            future_reward = compute_reward_async.remote(
-                                data=batch, config=self.config, tokenizer=self.tokenizer
-                            )
-                        else:
-                            reward_tensor, reward_extra_infos_dict = compute_reward(batch, self.reward_fn)
-
-                    # recompute old_log_probs
                     with marked_timer("old_log_prob", timing_raw, color="blue"):
                         old_log_prob = self.actor_rollout_wg.compute_log_prob(batch)
                         entropys = old_log_prob.batch["entropys"]
@@ -1178,6 +1264,22 @@ class RayPPOTrainer:
                             from verl.utils.debug.metrics import calculate_debug_metrics
 
                             metrics.update(calculate_debug_metrics(batch))
+
+                        if self._use_gspo_joint_log_prob_reward:
+                            gspo_reward_context = self._prepare_gspo_reward_metadata(batch)
+
+                    with marked_timer("reward", timing_raw, color="yellow"):
+                        # compute reward model score
+                        if self.use_rm and "rm_scores" not in batch.batch.keys():
+                            reward_tensor = self.rm_wg.compute_rm_score(batch)
+                            batch = batch.union(reward_tensor)
+
+                        if self.config.reward_model.launch_reward_fn_async:
+                            future_reward = compute_reward_async.remote(
+                                data=batch, config=self.config, tokenizer=self.tokenizer
+                            )
+                        else:
+                            reward_tensor, reward_extra_infos_dict = compute_reward(batch, self.reward_fn)
 
                     if self.use_reference_policy:
                         # compute reference log_prob
@@ -1199,6 +1301,14 @@ class RayPPOTrainer:
                         reward_extra_infos_dict: dict[str, list]
                         if self.config.reward_model.launch_reward_fn_async:
                             reward_tensor, reward_extra_infos_dict = ray.get(future_reward)
+
+                        if self._use_gspo_joint_log_prob_reward and gspo_reward_context is not None:
+                            reward_tensor = self._apply_gspo_token_reward(
+                                reward_tensor=reward_tensor,
+                                batch=batch,
+                                gspo_reward_context=gspo_reward_context,
+                            )
+
                         batch.batch["token_level_scores"] = reward_tensor
 
                         if reward_extra_infos_dict:
